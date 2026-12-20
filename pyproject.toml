@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "micro-pi"
+version = "0.1.0"
+description = "Minimal standalone PyTorch downscaling of Physical Intelligence's pi_1 architecture"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+viz = ["pillow", "numpy"]
+
+[project.scripts]
+micro-pi = "micro_pi.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["micro_pi*"]

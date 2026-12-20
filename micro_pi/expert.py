@@ -1,13 +1,15 @@
 import math
 import torch
 import torch.nn as nn
-from model.block import Block
-from model.config import ModelConfig
-from model.llm import BackboneLM
-from model.vit import ViT
+from micro_pi.block import Block
+from micro_pi.config import ModelConfig
+from micro_pi.llm import BackboneLM
+from micro_pi.vit import ViT
 
 
 class GenerationExpert(nn.Module):
+    """Flow-matching action & asymmetric future-video generation expert (pi_1 Sec 3.3)."""
+
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.cfg = cfg
@@ -41,7 +43,7 @@ class GenerationExpert(nn.Module):
             x = torch.cat([x, self.vid_in(noisy_vid) + self.vid_pos[:, :V]], dim=1)
             t_v = t_act if t_vid is None else t_vid
             t_emb = torch.cat([t_emb, self._time_emb(t_v)[:, None].expand(-1, V, -1)], dim=1)
-            # Asymmetric mask (Sec 3.3): actions never see video; video sees prefix + actions + video.
+            # Asymmetric mask: actions never see video; video sees prefix + actions + video.
             act_m = torch.cat([valid[:, :P], valid.new_ones(B, H), valid.new_zeros(B, V)], dim=1)[:, None].expand(-1, H, -1)
             vid_m = torch.cat([valid[:, :P], valid.new_ones(B, H + V)], dim=1)[:, None].expand(-1, V, -1)
             mask = torch.cat([act_m, vid_m], dim=1)[:, None]
@@ -61,6 +63,13 @@ class GenerationExpert(nn.Module):
 
 
 class ValueExpert(nn.Module):
+    """Distributional V(s) / Q(s, a) tower with tiered [V, a_{1:H}, Q] mask (pi_1 Sec 3.4).
+
+    Rule-agnostic by design: exposes raw distributional logits, expectations, raw advantage
+    A = E[Q] - E[V], and a default CDF quantile. Custom advantage-scaling rules can be plugged
+    in externally during training without modifying the model.
+    """
+
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.cfg = cfg
@@ -71,12 +80,10 @@ class ValueExpert(nn.Module):
         self.norm = nn.RMSNorm(cfg.d_value)
         self.v_head = nn.Linear(cfg.d_value, cfg.value_bins)
         self.q_head = nn.Linear(cfg.d_value, cfg.value_bins)
-        if cfg.mup_init:
-            for h in (self.v_head, self.q_head):
-                nn.init.zeros_(h.weight)
-                nn.init.zeros_(h.bias)
+        for h in (self.v_head, self.q_head):
+            nn.init.zeros_(h.weight)
+            nn.init.zeros_(h.bias)
         self.register_buffer("support", torch.linspace(0.0, 1.0, cfg.value_bins))
-        self.register_buffer("adv_rms", torch.tensor(0.05))
         self._c51_gamma = 0.98
         self.register_buffer("c51_proj", self.to_two_hot((0.98 ** cfg.horizon) * self.support))
 
@@ -106,7 +113,12 @@ class ValueExpert(nn.Module):
     def expected(self, logits: torch.Tensor) -> torch.Tensor:
         return (logits.softmax(-1) * self.support).sum(-1)
 
+    def advantage(self, v_logits: torch.Tensor, q_logits: torch.Tensor) -> torch.Tensor:
+        """Raw 1-chunk advantage A = E[Q(s, a)] - E[V(s)]."""
+        return self.expected(q_logits) - self.expected(v_logits)
+
     def quantile(self, v_logits: torch.Tensor, q_logits: torch.Tensor) -> torch.Tensor:
+        """Default CDF quantile: F_V(E[Q(s, a)]) in [0, 1]."""
         p = v_logits.softmax(-1)
         cdf = p.cumsum(-1) - 0.5 * p
         K = p.shape[-1]
@@ -116,20 +128,6 @@ class ValueExpert(nn.Module):
         c_lo = cdf.gather(-1, lo.unsqueeze(-1)).squeeze(-1)
         c_hi = cdf.gather(-1, (lo + 1).unsqueeze(-1)).squeeze(-1)
         return (c_lo + w * (c_hi - c_lo)).clamp(0.0, 1.0)
-
-    def mann_whitney_quantile(self, v_logits: torch.Tensor, q_logits: torch.Tensor) -> torch.Tensor:
-        """Full-distribution Mann-Whitney advantage P(Z_Q > Z_V) + 0.5 P(Z_Q == Z_V) in [0, 1]."""
-        p_v, p_q = v_logits.softmax(-1), q_logits.softmax(-1)
-        return (p_q * (p_v.cumsum(-1) - 0.5 * p_v)).sum(-1).clamp(0.0, 1.0)
-
-    def adv_quantile(self, v_logits: torch.Tensor, q_logits: torch.Tensor, update_rms: bool = False) -> torch.Tensor:
-        """Standardized 1-chunk advantage quantile Phi((E[Q] - E[V]) / sigma_A) in [0, 1]."""
-        adv = self.expected(q_logits) - self.expected(v_logits)
-        if update_rms and adv.numel() > 1:
-            rms = adv.detach().pow(2).mean().sqrt().clamp(min=0.01)
-            self.adv_rms.mul_(0.98).add_(rms, alpha=0.02)
-        z = adv / (self.adv_rms.clamp(min=0.01) * math.sqrt(2.0))
-        return (0.5 * (1.0 + torch.erf(z))).clamp(0.0, 1.0)
 
     def to_two_hot(self, target: torch.Tensor) -> torch.Tensor:
         K = self.support.shape[0]
@@ -142,7 +140,7 @@ class ValueExpert(nn.Module):
         return out
 
     def to_hl_gauss(self, target: torch.Tensor, sigma: float | None = None) -> torch.Tensor:
-        """Truncated HL-Gauss target projection (Farebrother et al. ICML 2024; default sigma = 0.75 / (K - 1))."""
+        """Truncated HL-Gauss target projection (default sigma = 0.75 / (K - 1))."""
         K = self.support.shape[0]
         w = 1.0 / (K - 1)
         sig = (0.75 * w if sigma is None else sigma) * math.sqrt(2.0)
@@ -152,7 +150,7 @@ class ValueExpert(nn.Module):
         return p / p.sum(dim=-1, keepdim=True).clamp(min=1e-8)
 
     def bellman_proj(self, gamma: float = 0.98) -> torch.Tensor:
-        """Expectation-preserving C51 Bellman shift matrix (K, K) mapping support z_j -> gamma^H * z_j."""
+        """Expectation-preserving C51 Bellman shift matrix mapping support z_j -> gamma^H * z_j."""
         if abs(gamma - self._c51_gamma) > 1e-8:
             self.c51_proj.copy_(self.to_two_hot((gamma ** self.cfg.horizon) * self.support))
             self._c51_gamma = gamma
@@ -160,6 +158,8 @@ class ValueExpert(nn.Module):
 
 
 class MicroPi(nn.Module):
+    """Standalone 3-tower Mixture-of-Transformers downscaling of Physical Intelligence's pi_1."""
+
     def __init__(self, cfg: ModelConfig | None = None):
         super().__init__()
         self.cfg = ModelConfig() if cfg is None else cfg
@@ -202,39 +202,18 @@ class MicroPi(nn.Module):
         img_tokens = None if img is None else self.vit(img)
         return self._decode_reasoning(img_tokens, state, prompt, q=q)
 
-    def _flow_sample(self, img_tokens, state, tokens, q=None, steps: int | None = None,
-                     solver: str | None = None, cfg_scale: float | None = None):
+    def _flow_sample(self, img_tokens, state, tokens, q=None, steps: int = 8):
         B, d = len(tokens), tokens.device
-        solver = self.cfg.flow_solver if solver is None else solver
-        w = self.cfg.cfg_scale if cfg_scale is None else cfg_scale
-        steps = (4 if solver == "midpoint" else 8) if steps is None else steps
         dt = 1.0 / steps
         _, cache, valid = self.backbone(img_tokens, state, tokens, q=q)
-        u_cache = u_valid = None
-        if self.cfg.use_value and w > 1.0:
-            _, u_cache, u_valid = self.backbone(img_tokens, state, tokens, q=torch.full((B,), -1.0, device=d))
-
-        def vel(x, t_s: float):
-            t = torch.full((B,), t_s, device=d, dtype=x.dtype)
-            vc = self.velocity(x, t, cache, valid)
-            if u_cache is None:
-                return vc
-            vu = self.velocity(x, t, u_cache, u_valid)
-            return vu + w * (vc - vu)
-
         a = torch.randn(B, self.cfg.horizon, self.cfg.action_dim, device=d)
         for i in range(steps):
-            if solver == "midpoint":
-                a = a + dt * vel(a + 0.5 * dt * vel(a, i * dt), (i + 0.5) * dt)
-            elif solver == "euler":
-                a = a + dt * vel(a, i * dt)
-            else:
-                raise ValueError(f"Unknown flow solver: {solver}")
+            t = torch.full((B,), i * dt, device=d, dtype=a.dtype)
+            a = a + dt * self.velocity(a, t, cache, valid)
         return a
 
     @torch.no_grad()
-    def act(self, img, state, prompt, q=None, reasoning=None, steps: int | None = None,
-            solver: str | None = None, cfg_scale: float | None = None):
+    def act(self, img, state, prompt, q=None, reasoning=None, steps: int = 8):
         B, d = len(prompt), prompt.device
         if self.cfg.use_value and q is None:
             q = torch.ones(B, device=d)
@@ -242,4 +221,4 @@ class MicroPi(nn.Module):
         if self.cfg.use_reasoning and reasoning is None:
             reasoning = self._decode_reasoning(img_tokens, state, prompt, q=q)
         tokens = torch.cat([prompt, reasoning], dim=1) if reasoning is not None and reasoning.shape[1] > 0 else prompt
-        return self._flow_sample(img_tokens, state, tokens, q=q, steps=steps, solver=solver, cfg_scale=cfg_scale)
+        return self._flow_sample(img_tokens, state, tokens, q=q, steps=steps)

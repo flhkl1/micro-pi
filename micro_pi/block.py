@@ -15,13 +15,13 @@ def rope(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
 
 
 def rope_2d(x: torch.Tensor, row: torch.Tensor, col: torch.Tensor) -> torch.Tensor:
-    """2D Axial RoPE (Heo et al. ECCV 2024): rotate first half by row, second half by col."""
+    """2D Axial RoPE: rotate first half of head channels by row, second half by col."""
     xr, xc = x.chunk(2, dim=-1)
     return torch.cat([rope(xr, row), rope(xc, col)], dim=-1)
 
 
 class Block(nn.Module):
-    """Pre-RMSNorm Transformer block with QK-Norm, 1D/2D RoPE, SwiGLU, KV-memory, and adaLN-Zero hooks."""
+    """Pre-RMSNorm Transformer block with QK-Norm, 1D/2D RoPE, SwiGLU, KV-memory, and adaLN-Zero."""
 
     def __init__(self, dim: int, heads: int, head_dim: int, learnable_temp: bool = False):
         super().__init__()
@@ -30,7 +30,6 @@ class Block(nn.Module):
         self.qkv = nn.Linear(dim, 3 * heads * head_dim, bias=False)
         self.q_norm = nn.RMSNorm(head_dim)
         self.k_norm = nn.RMSNorm(head_dim)
-        # Learnable log-scale (Henry et al. 2020 / SwinV2 2022) lifts QK-Norm's fixed sqrt(d) logit ceiling.
         self.log_scale = nn.Parameter(torch.full((1, heads, 1, 1), math.log(1.5))) if learnable_temp else None
         self.out = nn.Linear(heads * head_dim, dim, bias=False)
         self.norm2 = nn.RMSNorm(dim)
@@ -45,7 +44,7 @@ class Block(nn.Module):
         if self.log_scale is not None:
             q = q * self.log_scale.clamp(max=math.log(10.0)).exp()
         q, k = (rope_2d(q, *pos), rope_2d(k, *pos)) if isinstance(pos, tuple) else (rope(q, pos), rope(k, pos))
-        kv = (k, v)  # snapshot own KV before prepending cross-tower memory
+        kv = (k, v)
         if memory is not None:
             k = torch.cat([memory[0], k], dim=2)
             v = torch.cat([memory[1], v], dim=2)
